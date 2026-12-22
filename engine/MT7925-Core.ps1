@@ -125,9 +125,112 @@ function ConvertFrom-MTBcdTestSigning {
     $BcdText -match "(?im)^\s*testsigning\s+($script:MTBcdYes)\s*$"
 }
 
+function ConvertFrom-MTBcdLoaders {
+    <#
+        Pure: the Windows boot entries in 'bcdedit /enum osloader /v' text, as objects
+        with Id, OsDevice, SystemRoot. The label of the id line is localized, so the id
+        is the first {guid} after each dashed line; the element names are not localized.
+    #>
+    param([string]$BcdText)
+    foreach ($block in @($BcdText -split '(?m)^-{5,}\s*$' | Select-Object -Skip 1)) {
+        if ($block -notmatch '\{[0-9a-fA-F-]{36}\}') { continue }
+        $id = $Matches[0]
+        $osDevice   = if ($block -match '(?im)^\s*osdevice\s+(\S.*?)\s*$')   { $Matches[1] }
+        $systemRoot = if ($block -match '(?im)^\s*systemroot\s+(\S.*?)\s*$') { $Matches[1] }
+        [pscustomobject]@{ Id = $id; OsDevice = $osDevice; SystemRoot = $systemRoot }
+    }
+}
+
+function Select-MTBcdLoader {
+    <#
+        Pure: the id of the entry that starts the Windows at $WindowsDir (C:\Windows), or
+        $null when none does or it is unclear which. $DefaultId settles duplicates.
+    #>
+    param([object[]]$Loaders, [string]$WindowsDir, [string]$DefaultId)
+    $drive = $WindowsDir.Substring(0, 2)
+    $ids = @($Loaders | Where-Object { $_ -and $_.OsDevice -eq "partition=$drive" -and $_.SystemRoot -eq $WindowsDir.Substring(2) } |
+             ForEach-Object { $_.Id })
+    if ($ids.Count -eq 1) { return $ids[0] }
+    if ($DefaultId -and $ids -contains $DefaultId) { return $DefaultId }
+    $null
+}
+
+function Test-MTLegacyBios {
+    # Confirm-SecureBootUEFI throws PlatformNotSupported on legacy BIOS only. Anything
+    # else (UEFI, not elevated, no such cmdlet) counts as "not known to be legacy".
+    try { [void](Confirm-SecureBootUEFI -ErrorAction Stop); $false }
+    catch [System.PlatformNotSupportedException] { $true }
+    catch { $false }
+}
+
+function Get-MTBcdFiles {
+    # Every \Boot\BCD on this PC. The volume path is used because the "System Reserved"
+    # partition normally has no drive letter; bcdedit /store accepts it.
+    foreach ($part in @(Get-Partition -ErrorAction SilentlyContinue)) {
+        $volume = @($part.AccessPaths | Where-Object { $_ -like '\\?\Volume*' })[0]
+        if ($volume -and [IO.File]::Exists("${volume}Boot\BCD")) { "${volume}Boot\BCD" }
+    }
+}
+
+function Get-MTBcdTarget {
+    <#
+        Which BCD store/entry bcdedit should use. Normally the system store and
+        {current}. But when Windows was started by a foreign loader (e.g. GRUB
+        chainloading bootmgr on legacy BIOS) the BCD hive is not mounted and plain
+        bcdedit fails with "The boot configuration data store could not be opened".
+        Then address the store file directly. {current} does not exist there and
+        {default} may be another Windows, so use the entry that starts THIS Windows,
+        and only when exactly one store has it: never guess with boot settings.
+        Returns @{ Store = <extra args>; Id = <entry>; Path = <file or $null> } or $null.
+    #>
+    $ErrorActionPreference = 'Continue'
+    & bcdedit.exe /enum '{current}' 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) { return @{ Store = @(); Id = '{current}'; Path = $null } }
+    if (-not (Test-MTLegacyBios)) { return $null }
+
+    $found = @(foreach ($file in @(Get-MTBcdFiles)) {
+        $loaders = (& bcdedit.exe /store $file /enum osloader /v 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        if ($LASTEXITCODE -ne 0) { continue }
+        $manager = (& bcdedit.exe /store $file /enum '{bootmgr}' /v 2>&1 | ForEach-Object { "$_" }) -join "`n"
+        $defaultId = if ($manager -match '(?im)^\s*default\s+(\{[0-9a-f-]{36}\})') { $Matches[1] }
+        $id = Select-MTBcdLoader -Loaders @(ConvertFrom-MTBcdLoaders $loaders) -WindowsDir $env:SystemRoot -DefaultId $defaultId
+        if ($id) { @{ Store = @('/store', $file); Id = $id; Path = $file } }
+    })
+    if ($found.Count -eq 1) { return $found[0] }
+    $null
+}
+
 function Test-MTTestSigning {
     # Configured for the NEXT boot (what bcdedit says).
-    ConvertFrom-MTBcdTestSigning ((bcdedit /enum '{current}') -join "`n")
+    $t = Get-MTBcdTarget
+    if (-not $t) { return $false }
+    $ErrorActionPreference = 'Continue'
+    $store = $t.Store
+    ConvertFrom-MTBcdTestSigning ((& bcdedit.exe @store /enum $t.Id 2>&1 | ForEach-Object { "$_" }) -join "`n")
+}
+
+function Set-MTTestSigning {
+    <# Runs bcdedit /set testsigning on|off against the right store; logs bcdedit's text on failure. #>
+    param([ValidateSet('on','off')][string]$Value)
+    $t = Get-MTBcdTarget
+    if (-not $t) {
+        $out = & bcdedit.exe /enum '{current}' 2>&1 | ForEach-Object { "$_" }
+        Write-MTLog 'Windows could not open its boot settings (BCD store). bcdedit says:' 'error'
+        $out | Where-Object { $_.Trim() } | ForEach-Object { Write-MTLog "  $_" 'error' }
+        Write-MTLog 'No single \Boot\BCD entry could be matched to this Windows, so nothing was changed. See Troubleshooting in the README.' 'error'
+        return $false
+    }
+    if ($t.Path) { Write-MTLog "System BCD store is not mounted (foreign boot loader?); using $($t.Path) entry $($t.Id)." 'warn' }
+    $ErrorActionPreference = 'Continue'
+    $store = $t.Store
+    $out = & bcdedit.exe @store /set $t.Id testsigning $Value 2>&1 | ForEach-Object { "$_" }
+    $code = $LASTEXITCODE
+    if ($code -ne 0) {
+        Write-MTLog "bcdedit failed (exit code $code):" 'error'
+        $out | Where-Object { $_.Trim() } | ForEach-Object { Write-MTLog "  $_" 'error' }
+        return $false
+    }
+    $true
 }
 
 function Test-MTTestSigningActive {
@@ -261,8 +364,10 @@ function Get-MTCompetingDrivers {
 # ---------------------------------------------------------------------------
 function Enable-MTTestSigning {
     Write-MTLog '=== Enabling test signing ===' 'step'
-    bcdedit /set testsigning on | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-MTLog 'Failed to enable test signing (is Secure Boot still on?).' 'error'; return $false }
+    if (-not (Set-MTTestSigning -Value on)) {
+        Write-MTLog 'Failed to enable test signing. Common causes: Secure Boot is still ON in the firmware, or the tool is not running as administrator.' 'error'
+        return $false
+    }
     Write-MTLog 'Test signing enabled. REBOOT, then run the fix again to finish.' 'good'
     Write-MTLog "(A 'Test Mode' watermark after reboot is expected and harmless.)" 'info'
     $true
@@ -270,8 +375,7 @@ function Enable-MTTestSigning {
 
 function Disable-MTTestSigning {
     Write-MTLog '=== Disabling test signing (hardening) ===' 'step'
-    bcdedit /set testsigning off | Out-Null
-    if ($LASTEXITCODE -ne 0) { Write-MTLog 'Failed to disable test signing.' 'error'; return $false }
+    if (-not (Set-MTTestSigning -Value off)) { Write-MTLog 'Failed to disable test signing.' 'error'; return $false }
     Write-MTLog 'Test signing disabled. REBOOT; the driver keeps working on its embedded' 'good'
     Write-MTLog 'Microsoft signature. After reboot you can re-enable Secure Boot in BIOS.' 'good'
     $true

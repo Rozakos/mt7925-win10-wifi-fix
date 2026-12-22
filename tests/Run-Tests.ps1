@@ -49,6 +49,50 @@ foreach ($no in 'No', 'Nein', 'Non', (-join [char[]](0x038C,0x03C7,0x03B9)), (-j
 }
 Assert-Equal 'bcdedit without testsigning line' $false (ConvertFrom-MTBcdTestSigning ($bcd -replace '(?m)^testsigning.*$', ''))
 
+# --- BCD store fallback (legacy BIOS started by a foreign boot loader) -------
+$g1 = '{11111111-1111-1111-1111-111111111111}'; $g2 = '{22222222-2222-2222-2222-222222222222}'
+function New-BcdText($Entries) {   # 'Bezeichner': the id label is localized
+    ($Entries | ForEach-Object { "`nWindows-Startladeprogramm`n-------------------------`nBezeichner              $($_[0])`ndevice                  partition=$($_[1])`nosdevice                partition=$($_[1])`nsystemroot              \WINDOWS`n" }) -join ''
+}
+$two = @(ConvertFrom-MTBcdLoaders (New-BcdText @(@($g1, 'D:'), @($g2, 'C:'))))
+Assert-Equal 'bcd loaders: count' 2 $two.Count
+Assert-Equal 'bcd loaders: fields' "$g2 partition=C: \WINDOWS" "$($two[1].Id) $($two[1].OsDevice) $($two[1].SystemRoot)"
+Assert-Equal 'bcd loaders: empty text' 0 @(ConvertFrom-MTBcdLoaders '').Count
+Assert-Equal 'bcd pick: running Windows, not the default' $g2 (Select-MTBcdLoader $two 'C:\Windows' $g1)
+Assert-Equal 'bcd pick: other Windows only' '' (Select-MTBcdLoader $two[0] 'C:\Windows' $g1)
+$dup = @(ConvertFrom-MTBcdLoaders (New-BcdText @(@($g1, 'C:'), @($g2, 'C:'))))
+Assert-Equal 'bcd pick: duplicates, default decides' $g2 (Select-MTBcdLoader $dup 'C:\Windows' $g2)
+Assert-Equal 'bcd pick: duplicates, unclear' '' (Select-MTBcdLoader $dup 'C:\Windows' '')
+
+# The whole decision with a fake bcdedit (a function wins over the program), so
+# nothing real is read or changed.
+& {
+    $env0 = $env:SystemRoot; $env:SystemRoot = 'C:\Windows'
+    $script:stores = @{}; $script:sets = @(); $script:systemStore = $false; $script:legacy = $true
+    function bcdedit.exe {
+        $line = $args -join ' '; $global:LASTEXITCODE = 0
+        if ($line -match '/set') { $script:sets += $line; return }
+        if ($args[0] -ne '/store') { if (-not $script:systemStore) { $global:LASTEXITCODE = 1; 'could not be opened' }; return }
+        if ($line -match 'osloader') { $script:stores[$args[1]] }
+    }
+    function Get-MTBcdFiles { $script:stores.Keys }
+    function Test-MTLegacyBios { $script:legacy }
+    function Get-Sets { $script:sets = @(); $ok = Set-MTTestSigning -Value on; "$ok $($script:sets -join ';')" }
+    try {
+        $mine = New-BcdText @(,@($g1, 'C:')); $other = New-BcdText @(,@($g2, 'D:'))
+        $script:stores = @{ 'V1\BCD' = $other; 'V2\BCD' = $mine }
+        Assert-Equal 'bcd: only the store of this Windows' "True /store V2\BCD /set $g1 testsigning on" (Get-Sets)
+        $script:stores = @{ 'V1\BCD' = $other }
+        Assert-Equal 'bcd: only a foreign store -> untouched' 'False ' (Get-Sets)
+        $script:stores = @{ 'V1\BCD' = $mine; 'V2\BCD' = $mine }
+        Assert-Equal 'bcd: two matching stores -> untouched' 'False ' (Get-Sets)
+        $script:stores = @{ 'V2\BCD' = $mine }; $script:legacy = $false
+        Assert-Equal 'bcd: not legacy BIOS -> untouched' 'False ' (Get-Sets)
+        $script:systemStore = $true
+        Assert-Equal 'bcd: normal store, as before' 'True /set {current} testsigning on' (Get-Sets)
+    } finally { $env:SystemRoot = $env0 }
+}
+
 # --- INF injection ---------------------------------------------------------
 $inf = @(
     '[Manufacturer]',
