@@ -41,6 +41,23 @@ PCI\VEN_14C3&DEV_7925
 `SUBSYS_` is your OEM board variant; the tool detects it automatically, so it works on
 any MT7925 laptop (Lenovo, HP, Dell, Asus, …), not just one model.
 
+## Try this first: a newer driver without patching
+
+Two people reported that a recent Dell package made the card work on Windows 10 without
+this tool ([#5](https://github.com/Rozakos/mt7925-win10-wifi-fix/issues/5),
+[#4](https://github.com/Rozakos/mt7925-win10-wifi-fix/pull/4)). It needs no test signing
+and no Secure Boot change, so try it first:
+
+1. Install a current MediaTek MT7925 Wi-Fi driver from your laptop maker, or
+   [Dell's package 7TY65](https://www.dell.com/support/home/en-us/drivers/driversdetails?driverid=7ty65).
+2. If the card still shows a warning, open **Device Manager**, right-click it and choose
+   **Update driver → Browse my computer for drivers → Let me pick from a list of available
+   drivers on my computer → Network adapters**.
+3. Pick **MediaTek, Inc.** and **MediaTek Wi-Fi 7 MT7925 Wireless LAN Card**.
+
+This is based on those two reports; we have not tested it on other boards. If the card
+still does not start, use the tool below.
+
 ## Quick start (GUI — recommended)
 
 1. Download/clone this repo.
